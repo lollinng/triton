@@ -33,9 +33,7 @@ lowerLocalScGt(Location loc, MLIRContext *ctx, MemDescType memDescTy,
     return loadLocalAddrs(loc, llvmElemTy, addrs, rewriter, targetInfo);
 
   Value currentCtaId;
-  if (llvm::any_of(addrs, [](const LocalSharedMemoryAddress &addr) {
-        return addr.ctaId.has_value();
-      }))
+  if (!addrs.empty() && addrs.front().ctaId)
     currentCtaId = targetInfo.getClusterCTAId(rewriter, loc);
   for (auto [i, addr] : llvm::enumerate(addrs)) {
     if (addr.ctaId) {
