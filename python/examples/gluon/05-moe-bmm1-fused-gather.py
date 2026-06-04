@@ -1526,6 +1526,54 @@ def test_op_consan():
         test_op(GPT_OSS_120B_CONFIG, batch_size=128)
 
 
+@pytest.mark.skipif(not is_blackwell(), reason="Gluon MoE BMM1 fused-gather is only supported on Blackwell GPUs")
+def test_op_fpsan():
+    p0 = _select_tiny16_config(4)
+    assert p0 is not None
+    p0 = replace(p0, X_NUM_BUFS=2, W_NUM_BUFS=2)
+    p1 = replace(
+        p0,
+        BLOCK_M=32,
+        X_GATHER_MULTICAST=False,
+        W_SCALE_MULTICAST=False,
+        REUSE_GATHER_INDICES=True,
+        INLINE_MMA_INPUT_RELEASE=True,
+        REVERSE_K_TILES=True,
+    )
+    configs = (p0, p1)
+
+    def run(p: KernelConfig) -> torch.Tensor:
+        prepared = prepare_case(
+            GPT_OSS_120B_CONFIG,
+            batch_size=128,
+            device=f"cuda:{torch.cuda.current_device()}",
+            p=p,
+        )
+        for off_k in range(0, prepared.x.shape[1], p.BLOCK_K):
+            prepared.x[:, off_k:off_k + p.BLOCK_K] = (448.0, 0.015625, -448.0, 1.0)[(off_k // p.BLOCK_K) % 4]
+        precision_config = make_precision_config(prepared)
+        acc_fpsan_probe = torch.zeros(
+            (prepared.out_shape[0], prepared.out_shape[1] * prepared.fused_activation.specs.reduction_n),
+            dtype=torch.float32,
+            device=prepared.x.device,
+        )
+        run_kernel(
+            prepared,
+            lambda **kwargs: matmul(**kwargs, p=p, acc_fpsan_probe=acc_fpsan_probe),
+            precision_config,
+            make_output_buffer(prepared),
+        )
+        return acc_fpsan_probe.view(torch.int32)
+
+    normal = tuple(run(p) for p in configs)
+    assert not torch.equal(*normal)
+
+    with triton.knobs.compilation.scope():
+        triton.knobs.compilation.instrumentation_mode = "fpsan"
+        fpsan = tuple(run(p) for p in configs)
+    assert torch.equal(*fpsan)
+
+
 # ===-----------------------------------------------------------------------===#
 # Benchmarking
 # ===-----------------------------------------------------------------------===#
