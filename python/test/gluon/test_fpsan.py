@@ -1477,12 +1477,14 @@ def _dot_scaled_payload_u32(a_data: np.ndarray, b_data: np.ndarray, a_scale, b_s
     return _unmix_payload_u32_to_f32_bits_i32(out.astype(np.uint32))
 
 
-def _mm_scaled_payload_u32(a_u8: np.ndarray, b_u8: np.ndarray, a_scale_u8: np.ndarray, b_scale_u8: np.ndarray,
-                           c_i32: np.ndarray = None, a_pack: int = 1, b_pack: int = 1, type_a: str = "e2m1",
-                           type_b: str = "e2m1", scale_factor: int = 32, scale_type: str = "e8m0") -> np.ndarray:
+def _mm_scaled_payload_bits(a_u8: np.ndarray, b_u8: np.ndarray, a_scale_u8: np.ndarray, b_scale_u8: np.ndarray,
+                            c_bits: np.ndarray = None, a_pack: int = 1, b_pack: int = 1, type_a: str = "e2m1",
+                            type_b: str = "e2m1", scale_factor: int = 32, scale_type: str = "e8m0",
+                            acc_type: str = "f32") -> np.ndarray:
     a_scale = a_scale_u8.astype(np.uint64)
     b_scale = b_scale_u8.astype(np.uint64)
-    c_u = _mix_f32_bits_to_payload_u32(c_i32).astype(np.uint64) if c_i32 is not None else None
+    acc_width = _float_dtype_info(acc_type)[0]
+    c_u = _mix_float_bits(c_bits, acc_type).astype(np.uint64) if c_bits is not None else None
 
     m = a_u8.shape[0]
     n = b_u8.shape[1]
@@ -1527,16 +1529,16 @@ def _mm_scaled_payload_u32(a_u8: np.ndarray, b_u8: np.ndarray, a_scale_u8: np.nd
 
     out = c_u.copy() if c_u is not None else np.zeros((m, n), dtype=np.uint64)
     compute_mask = np.uint64(0xFFFF)
-    mask32 = np.uint64(0xFFFFFFFF)
+    acc_mask = _low_mask_u64(acc_width)
     for group in range(k // scale_factor):
         start = group * scale_factor
         end = start + scale_factor
         lhs = (a_payload[:, start:end] * a_scale_payload[:, group:group + 1]) & compute_mask
         rhs = (b_payload[start:end, :] * b_scale_payload[:, group][None, :]) & compute_mask
-        lhs = _signed_cast_payload_u64(lhs, 16, 32)
-        rhs = _signed_cast_payload_u64(rhs, 16, 32)
-        out = (out + (lhs @ rhs)) & mask32
-    return _unmix_payload_u32_to_f32_bits_i32(out.astype(np.uint32))
+        lhs = _signed_cast_payload_u64(lhs, 16, acc_width)
+        rhs = _signed_cast_payload_u64(rhs, 16, acc_width)
+        out = (out + (lhs @ rhs)) & acc_mask
+    return _unmix_payload_to_float_bits(out, acc_type)
 
 
 _DOT_FLOAT_DTYPES = [
@@ -1601,8 +1603,11 @@ _DOT_FMA_CASES = [
 ]
 
 _MMA_V2_CASES = [
-    pytest.param(*dtypes, 8 if dtypes[0] == "f64" else 16, 8, _native_mma_k(dtypes[0]), 8 if dtypes[0] == "f64" else 16,
-                 id="-".join(dtypes)) for dtypes in _DOT_FMA_DTYPES
+    pytest.param("f64", "f64", "f64", 32, 32, 32, 8, id="f64-f64-f64-broad"),
+    *[
+        pytest.param(*dtypes, 8 if dtypes[0] == "f64" else 16, 8, _native_mma_k(dtypes[0]),
+                     8 if dtypes[0] == "f64" else 16, id=f"{'-'.join(dtypes)}-minimum") for dtypes in _DOT_FMA_DTYPES
+    ],
 ]
 
 _WARP_GROUP_MMA_CASES = [
@@ -1637,8 +1642,6 @@ _TCGEN05_MMA_SCALED_CASES = [
 @pytest.mark.parametrize(("type_a", "type_b", "acc_type", "m", "n", "k"), _DOT_FMA_CASES)
 def test_dot_fma(device, type_a, type_b, acc_type, m, n, k, fresh_knobs):
     _require_cuda_backend(device)
-    if is_cuda() and torch.cuda.get_device_capability()[0] < 9 and "e4m3" in (type_a, type_b):
-        pytest.skip("E4M3 requires Hopper or newer")
 
     M = gl.constexpr(m)
     N = gl.constexpr(n)
@@ -1670,6 +1673,10 @@ def test_dot_fma(device, type_a, type_b, acc_type, m, n, k, fresh_knobs):
     a_bits = _random_float_bits(rs, (m, k), type_a)
     b_bits = _random_float_bits(rs, (n, k), type_b)
     c_bits = _random_float_bits(rs, (m, n), acc_type)
+    if type_a == type_b == acc_type == "f64" and k >= 32:
+        carry_bits = _unmix_payload_to_float_bits(np.asarray([0x00000000FFFFFFFF], dtype=np.uint64), "f64")[0]
+        a_bits[0, :] = carry_bits
+        b_bits[0, :] = carry_bits
     exp_bits = _mm_payload_bits(a_bits, b_bits.T, c_bits, type_a, type_b, acc_type)
 
     _, aw = _as_float_bits_tensor(a_bits, type_a)
@@ -1689,8 +1696,6 @@ def test_dot_fma(device, type_a, type_b, acc_type, m, n, k, fresh_knobs):
 @pytest.mark.parametrize(("type_a", "type_b", "acc_type", "m", "n", "k", "instr_m"), _MMA_V2_CASES)
 def test_mma_v2(device, type_a, type_b, acc_type, m, n, k, instr_m, fresh_knobs):
     _require_cuda_backend(device)
-    if torch.cuda.get_device_capability()[0] < 9 and "e4m3" in (type_a, type_b):
-        pytest.skip("E4M3 requires Hopper or newer")
 
     M = gl.constexpr(m)
     N = gl.constexpr(n)
@@ -1725,6 +1730,10 @@ def test_mma_v2(device, type_a, type_b, acc_type, m, n, k, instr_m, fresh_knobs)
     a_bits = _random_float_bits(rs, (m, k), type_a)
     b_bits = _random_float_bits(rs, (k, n), type_b)
     c_bits = _random_float_bits(rs, (m, n), acc_type)
+    if type_a == type_b == acc_type == "f64" and k >= 32:
+        carry_bits = _unmix_payload_to_float_bits(np.asarray([0x00000000FFFFFFFF], dtype=np.uint64), "f64")[0]
+        a_bits[0, :] = carry_bits
+        b_bits[:, 0] = carry_bits
     exp_bits = _mm_payload_bits(a_bits, b_bits, c_bits, type_a, type_b, acc_type)
 
     _, aw = _as_float_bits_tensor(a_bits, type_a)
@@ -1857,7 +1866,8 @@ def test_warpgroup_mma(device, use_acc, is_async, type_a, type_b, acc_type, m, n
     _assert_payload_equal(out, exp_bits)
 
 
-@pytest.mark.skipif(not (is_hip_cdna4() or is_hip_gfx1250()), reason="Requires DotScaledOp support (CDNA4, or GFX1250)")
+@pytest.mark.skipif(not (is_cuda() or is_hip_cdna4() or is_hip_gfx1250()),
+                    reason="Requires DotScaledOp support (CUDA, CDNA4, or GFX1250)")
 @pytest.mark.parametrize("type_a", ["e2m1", "e4m3", "e5m2", "bf16", "fp16"])
 @pytest.mark.parametrize("type_b", ["e2m1", "e4m3", "e5m2", "bf16", "fp16"])
 def test_dot_scaled(device, type_a, type_b, fresh_knobs):
@@ -1923,9 +1933,9 @@ def test_dot_scaled(device, type_a, type_b, fresh_knobs):
         b = torch.tensor(b_bits, device="cuda",
                          dtype=torch.uint16).view(torch.bfloat16 if type_b == "bf16" else torch.float16)
 
-    exp_bits = _dot_scaled_payload_u32(a_bits, b_bits, None if type_a in ("bf16", "fp16") else a_scale_bits,
-                                       None if type_b in ("bf16", "fp16") else b_scale_bits, a_pack, b_pack, type_a,
-                                       type_b)
+    a_scale_ref = a_scale_bits if is_cuda() or type_a not in ("bf16", "fp16") else None
+    b_scale_ref = b_scale_bits if is_cuda() or type_b not in ("bf16", "fp16") else None
+    exp_bits = _dot_scaled_payload_u32(a_bits, b_bits, a_scale_ref, b_scale_ref, a_pack, b_pack, type_a, type_b)
 
     out = torch.empty((B, B), device="cuda", dtype=torch.int32)
     outw = triton.TensorWrapper(out, dtype=torch.float32)
@@ -2156,8 +2166,9 @@ def test_tcgen05_mma_two_ctas(device, use_acc, fresh_knobs):
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("acc_type", ["f16", "f32"])
 @pytest.mark.parametrize(("type_a", "type_b", "m", "n", "k", "scale_factor", "scale_type"), _TCGEN05_MMA_SCALED_CASES)
-def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale_type, fresh_knobs):
+def test_tcgen05_mma_scaled(device, acc_type, type_a, type_b, m, n, k, scale_factor, scale_type, fresh_knobs):
     _require_cuda_backend(device)
 
     M = gl.constexpr(m)
@@ -2169,7 +2180,7 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
 
     @gluon.jit
     def kernel(a_ptr, b_ptr, a_scale_ptr, b_scale_ptr, c_ptr, out_ptr, TYPE_A: gl.constexpr, TYPE_B: gl.constexpr,
-               SCALE_DTYPE: gl.constexpr):
+               SCALE_DTYPE: gl.constexpr, ACC_DTYPE: gl.constexpr, ACC_BITWIDTH: gl.constexpr):
         layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [gl.num_warps(), 1], [1, 0])
         IS_FP4_A: gl.constexpr = TYPE_A == "e2m1"
         IS_FP4_B: gl.constexpr = TYPE_B == "e2m1"
@@ -2204,8 +2215,8 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
             b_smem = gl.allocate_shared_memory(ELEM_DTYPE_B, [PACKED_K_B, N], b_nvmma_layout, b_tile)
             b_mma = b_smem
 
-        tmem_layout: gl.constexpr = TensorMemoryLayout((M, N), col_stride=1)
-        acc_tmem = allocate_tensor_memory(gl.float32, [M, N], layout=tmem_layout)
+        tmem_layout: gl.constexpr = TensorMemoryLayout((M, N), col_stride=32 // ACC_BITWIDTH)
+        acc_tmem = allocate_tensor_memory(ACC_DTYPE, [M, N], layout=tmem_layout)
         acc_tmem.store(gl.convert_layout(c_tile, acc_tmem.get_reg_layout()))
 
         a_scale_tmem = allocate_tensor_memory(SCALE_DTYPE, [M, SCALE_K], layout=scale_layout)
@@ -2246,10 +2257,10 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
     if scale_type == "e4m3":
         a_scale_bits = rs.randint(1, 0x40, size=(m, k // scale_factor), dtype=np.uint8)
         b_scale_bits = rs.randint(1, 0x40, size=(n, k // scale_factor), dtype=np.uint8)
-    c_bits = rs.randint(-(2**31), 2**31 - 1, size=(m, n), dtype=np.int32)
-    exp_bits = _mm_scaled_payload_u32(a_bits, b_ref_bits, a_scale_bits.view(np.uint8), b_scale_bits.view(np.uint8),
-                                      c_bits, a_pack=pack_factor_a, b_pack=pack_factor_b, type_a=type_a, type_b=type_b,
-                                      scale_factor=scale_factor, scale_type=scale_type)
+    c_bits = _random_float_bits(rs, (m, n), acc_type)
+    exp_bits = _mm_scaled_payload_bits(a_bits, b_ref_bits, a_scale_bits.view(np.uint8), b_scale_bits.view(np.uint8),
+                                       c_bits, a_pack=pack_factor_a, b_pack=pack_factor_b, type_a=type_a, type_b=type_b,
+                                       scale_factor=scale_factor, scale_type=scale_type, acc_type=acc_type)
 
     if type_a == "e2m1":
         a = torch.tensor(a_bits, device="cuda", dtype=torch.uint8)
@@ -2269,13 +2280,12 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
         a_scale = torch.tensor(a_scale_bits, device="cuda", dtype=torch.int8)
         b_scale = torch.tensor(b_scale_bits, device="cuda", dtype=torch.int8)
         scale_dtype = gl.int8
-    c = torch.tensor(c_bits, device="cuda", dtype=torch.int32)
-    out = torch.empty((m, n), device="cuda", dtype=torch.int32)
+    _, cw = _as_float_bits_tensor(c_bits, acc_type)
+    out, outw = _as_float_bits_tensor(np.empty((m, n), dtype=_float_dtype_info(acc_type)[2]), acc_type)
+    acc_bitwidth, _, _, _, _, acc_dtype = _float_dtype_info(acc_type)
 
-    cw = triton.TensorWrapper(c, dtype=torch.float32)
-    outw = triton.TensorWrapper(out, dtype=torch.float32)
-
-    kernel[(1, )](a, b, a_scale, b_scale, cw, outw, TYPE_A=type_a, TYPE_B=type_b, SCALE_DTYPE=scale_dtype)
+    kernel[(1, )](a, b, a_scale, b_scale, cw, outw, TYPE_A=type_a, TYPE_B=type_b, SCALE_DTYPE=scale_dtype,
+                  ACC_DTYPE=acc_dtype, ACC_BITWIDTH=acc_bitwidth)
 
     _assert_payload_equal(out, exp_bits)
 
@@ -2354,8 +2364,20 @@ def test_tcgen05_mma_scaled_two_ctas(device, fresh_knobs):
     a_scale_bits = rs.randint(1, 4, size=(M, K // 32), dtype=np.int8)
     b_scale_bits = rs.randint(1, 4, size=(N, K // 32), dtype=np.int8)
     c_bits = rs.randint(-(2**31), 2**31 - 1, size=(M, N), dtype=np.int32)
-    exp_bits = _mm_scaled_payload_u32(a_bits, b_bits.T, a_scale_bits.view(np.uint8), b_scale_bits.view(np.uint8),
-                                      c_bits, a_pack=1, b_pack=1, elem_type="e5m2")
+    exp_bits = _mm_scaled_payload_bits(
+        a_bits,
+        b_bits.T,
+        a_scale_bits.view(np.uint8),
+        b_scale_bits.view(np.uint8),
+        c_bits,
+        a_pack=1,
+        b_pack=1,
+        type_a="e5m2",
+        type_b="e5m2",
+        scale_factor=32,
+        scale_type="e8m0",
+        acc_type="f32",
+    )
 
     a = torch.tensor(a_bits, device="cuda", dtype=torch.uint8).view(torch.float8_e5m2)
     b = torch.tensor(b_bits, device="cuda", dtype=torch.uint8).view(torch.float8_e5m2)
